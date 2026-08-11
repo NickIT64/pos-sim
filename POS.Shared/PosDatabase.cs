@@ -13,6 +13,10 @@ namespace POS.Shared
 
     public record CashierRecord(int Id, string Name);
 
+    public record ProductRecord(int Id, string Plu, string Name, decimal Price, string Department, bool IsActive);
+
+    public record TransactionLineItem(string Plu, string Name, decimal UnitPrice, int Quantity);
+
     public record TransactionRecord(
         int Id,
         int ShiftId,
@@ -56,9 +60,12 @@ namespace POS.Shared
         Task<int> StartShiftAsync(int cashierId, int businessDayId);
         Task EndShiftAsync(int shiftId);
         Task<int> RecordTransactionAsync(int shiftId, decimal amount, string cardMethod, string result);
+        Task<int> RecordTransactionWithItemsAsync(int shiftId, decimal amount, string tenderType, string result, IReadOnlyList<TransactionLineItem> items);
         Task<IReadOnlyList<TransactionRecord>> GetTransactionsByShiftAsync(int shiftId);
         Task<ShiftSummary?> GetShiftSummaryAsync(int shiftId);
         Task<IReadOnlyList<ShiftSummary>> GetShiftsByBusinessDayAsync(int businessDayId);
+        Task<IReadOnlyList<ProductRecord>> GetProductsAsync(bool activeOnly = true);
+        Task<int> SaveProductAsync(ProductRecord product);
     }
 
     // ---------------------------------------------------------------------------
@@ -199,10 +206,30 @@ namespace POS.Shared
                         Timestamp  TEXT    NOT NULL,
                         FOREIGN KEY(ShiftId) REFERENCES Shifts(Id)
                     );
+
+                    CREATE TABLE IF NOT EXISTS Products (
+                        Id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                        Plu        TEXT    NOT NULL UNIQUE,
+                        Name       TEXT    NOT NULL,
+                        Price      REAL    NOT NULL CHECK(Price >= 0),
+                        Department TEXT    NOT NULL,
+                        IsActive   INTEGER NOT NULL DEFAULT 1 CHECK(IsActive IN (0, 1))
+                    );
+
+                    CREATE TABLE IF NOT EXISTS TransactionItems (
+                        Id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                        TransactionId INTEGER NOT NULL,
+                        Plu           TEXT    NOT NULL,
+                        Name          TEXT    NOT NULL,
+                        UnitPrice     REAL    NOT NULL,
+                        Quantity      INTEGER NOT NULL CHECK(Quantity > 0),
+                        FOREIGN KEY(TransactionId) REFERENCES Transactions(Id)
+                    );
                 ";
                 cmd.ExecuteNonQuery();
 
                 SeedDefaultCashierIfNeeded(conn, tx);
+                SeedDefaultProductsIfNeeded(conn, tx);
                 tx.Commit();
             }
             catch
@@ -438,6 +465,120 @@ namespace POS.Shared
             return id;
         }
 
+        public async Task<int> RecordTransactionWithItemsAsync(
+            int shiftId,
+            decimal amount,
+            string tenderType,
+            string result,
+            IReadOnlyList<TransactionLineItem> items)
+        {
+            if (items.Count == 0)
+                throw new ArgumentException("A sale must contain at least one item.", nameof(items));
+
+            await using var conn = await OpenConnectionAsync();
+            await using var tx = conn.BeginTransaction();
+
+            var transactionCmd = conn.CreateCommand();
+            transactionCmd.Transaction = tx;
+            transactionCmd.CommandText = @"
+                INSERT INTO Transactions (ShiftId, Amount, CardMethod, Result, Timestamp)
+                VALUES ($sid, $amount, $tender, $result, $ts);
+            ";
+            transactionCmd.Parameters.AddWithValue("$sid", shiftId);
+            transactionCmd.Parameters.AddWithValue("$amount", (double)amount);
+            transactionCmd.Parameters.AddWithValue("$tender", tenderType);
+            transactionCmd.Parameters.AddWithValue("$result", result);
+            transactionCmd.Parameters.AddWithValue("$ts", DateTime.UtcNow.ToString("o"));
+            await transactionCmd.ExecuteNonQueryAsync();
+
+            int transactionId = await GetLastInsertRowIdAsync(conn);
+            foreach (var item in items)
+            {
+                var itemCmd = conn.CreateCommand();
+                itemCmd.Transaction = tx;
+                itemCmd.CommandText = @"
+                    INSERT INTO TransactionItems (TransactionId, Plu, Name, UnitPrice, Quantity)
+                    VALUES ($transactionId, $plu, $name, $unitPrice, $quantity);
+                ";
+                itemCmd.Parameters.AddWithValue("$transactionId", transactionId);
+                itemCmd.Parameters.AddWithValue("$plu", item.Plu);
+                itemCmd.Parameters.AddWithValue("$name", item.Name);
+                itemCmd.Parameters.AddWithValue("$unitPrice", (double)item.UnitPrice);
+                itemCmd.Parameters.AddWithValue("$quantity", item.Quantity);
+                await itemCmd.ExecuteNonQueryAsync();
+            }
+
+            tx.Commit();
+            PosLogger.Info("DATABASE", $"Basket sale recorded: {result} {amount:C} via {tenderType} (ID: {transactionId})");
+            return transactionId;
+        }
+
+        public async Task<IReadOnlyList<ProductRecord>> GetProductsAsync(bool activeOnly = true)
+        {
+            await using var conn = await OpenConnectionAsync();
+            var cmd = conn.CreateCommand();
+            cmd.CommandText = @"
+                SELECT Id, Plu, Name, Price, Department, IsActive
+                FROM Products
+                WHERE $activeOnly = 0 OR IsActive = 1
+                ORDER BY Department, Name;
+            ";
+            cmd.Parameters.AddWithValue("$activeOnly", activeOnly ? 1 : 0);
+
+            var products = new List<ProductRecord>();
+            await using var reader = await cmd.ExecuteReaderAsync();
+            while (await reader.ReadAsync())
+            {
+                products.Add(new ProductRecord(
+                    reader.GetInt32(0),
+                    reader.GetString(1),
+                    reader.GetString(2),
+                    (decimal)reader.GetDouble(3),
+                    reader.GetString(4),
+                    reader.GetInt32(5) == 1));
+            }
+
+            return products;
+        }
+
+        public async Task<int> SaveProductAsync(ProductRecord product)
+        {
+            if (string.IsNullOrWhiteSpace(product.Plu) || string.IsNullOrWhiteSpace(product.Name))
+                throw new ArgumentException("PLU and product name are required.", nameof(product));
+            if (product.Price < 0)
+                throw new ArgumentOutOfRangeException(nameof(product), "Price cannot be negative.");
+
+            await using var conn = await OpenConnectionAsync();
+            var cmd = conn.CreateCommand();
+            cmd.CommandText = product.Id > 0
+                ? @"
+                    UPDATE Products
+                    SET Plu = $plu, Name = $name, Price = $price,
+                        Department = $department, IsActive = $active
+                    WHERE Id = $id;
+                "
+                : @"
+                    INSERT INTO Products (Plu, Name, Price, Department, IsActive)
+                    VALUES ($plu, $name, $price, $department, $active);
+                ";
+            if (product.Id > 0)
+                cmd.Parameters.AddWithValue("$id", product.Id);
+            cmd.Parameters.AddWithValue("$plu", product.Plu.Trim());
+            cmd.Parameters.AddWithValue("$name", product.Name.Trim());
+            cmd.Parameters.AddWithValue("$price", (double)product.Price);
+            cmd.Parameters.AddWithValue("$department", string.IsNullOrWhiteSpace(product.Department) ? "General" : product.Department.Trim());
+            cmd.Parameters.AddWithValue("$active", product.IsActive ? 1 : 0);
+            int rows = await cmd.ExecuteNonQueryAsync();
+            if (product.Id > 0)
+            {
+                if (rows == 0)
+                    throw new InvalidOperationException("The selected product no longer exists.");
+                return product.Id;
+            }
+
+            return await GetLastInsertRowIdAsync(conn);
+        }
+
         public async Task<IReadOnlyList<TransactionRecord>> GetTransactionsByShiftAsync(int shiftId)
         {
             if (shiftId <= 0) throw new ArgumentOutOfRangeException(nameof(shiftId));
@@ -578,6 +719,43 @@ namespace POS.Shared
             insertCmd.ExecuteNonQuery();
 
             PosLogger.Info("DATABASE", "Seeded default cashier with PIN 0000.");
+        }
+
+        private static void SeedDefaultProductsIfNeeded(SqliteConnection conn, SqliteTransaction tx)
+        {
+            var countCmd = conn.CreateCommand();
+            countCmd.Transaction = tx;
+            countCmd.CommandText = "SELECT COUNT(*) FROM Products;";
+            if (Convert.ToInt32(countCmd.ExecuteScalar()) > 0)
+            {
+                return;
+            }
+
+            var starterProducts = new[]
+            {
+                new ProductRecord(0, "000001", "Snickers Bar", 1.49m, "Confectionery", true),
+                new ProductRecord(0, "000002", "Cola 500ml", 2.19m, "Beverages", true),
+                new ProductRecord(0, "000003", "Salted Chips", 2.79m, "Snacks", true),
+                new ProductRecord(0, "000004", "Still Water 500ml", 1.09m, "Beverages", true)
+            };
+
+            foreach (var product in starterProducts)
+            {
+                var insertCmd = conn.CreateCommand();
+                insertCmd.Transaction = tx;
+                insertCmd.CommandText = @"
+                    INSERT INTO Products (Plu, Name, Price, Department, IsActive)
+                    VALUES ($plu, $name, $price, $department, $active);
+                ";
+                insertCmd.Parameters.AddWithValue("$plu", product.Plu);
+                insertCmd.Parameters.AddWithValue("$name", product.Name);
+                insertCmd.Parameters.AddWithValue("$price", (double)product.Price);
+                insertCmd.Parameters.AddWithValue("$department", product.Department);
+                insertCmd.Parameters.AddWithValue("$active", product.IsActive ? 1 : 0);
+                insertCmd.ExecuteNonQuery();
+            }
+
+            PosLogger.Info("DATABASE", "Seeded four default convenience-store products.");
         }
 
         private static async Task<int> GetLastInsertRowIdAsync(SqliteConnection conn)

@@ -11,6 +11,8 @@
 
   <ItemGroup>
     <ProjectReference Include="..\POS.Engine\POS.Engine.csproj" />
+    <ProjectReference Include="..\POS.Shared\POS.Shared.csproj" />
+    <ProjectReference Include="..\Omega\Omega.csproj" />
   </ItemGroup>
 
 </Project>

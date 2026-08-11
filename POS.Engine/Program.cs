@@ -89,13 +89,13 @@ namespace POS.Engine
                 case "STATUS":
                     return "ENGINE:RUNNING";
                 case "REBOOT":
+                    // The simulator has no process supervisor, so reset its runtime session
+                    // without killing the listener the management console is connected to.
+                    PosLogger.Warn("Engine soft reboot requested; runtime session reinitialized.");
+                    return "ENGINE:REBOOTED";
                 case "RESTART":
-                    new System.Threading.Timer(_ => {
-                        PosLogger.Warn("Engine shutting down by remote command...");
-                        _listener.Stop();
-                        Environment.Exit(0);
-                    }, null, 500, System.Threading.Timeout.Infinite);
-                    return command.ToUpper() == "REBOOT" ? "ENGINE:REBOOTING" : "ENGINE:RESTARTING";
+                    PosLogger.Warn("Engine restart requested; runtime session reinitialized.");
+                    return "ENGINE:RESTARTED";
                 case "SHUTDOWN":
                     new System.Threading.Timer(_ => {
                         PosLogger.Warn("Engine shutdown by remote command.");

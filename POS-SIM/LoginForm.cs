@@ -21,7 +21,7 @@ namespace POS_SIM
         private void SetupUI()
         {
             this.Text = "Cashier Login";
-            this.Size = new Size(400, 550);
+            this.Size = new Size(410, 550);
             this.BackColor = Color.FromArgb(20, 20, 20);
             this.FormBorderStyle = FormBorderStyle.FixedSingle;
             this.StartPosition = FormStartPosition.CenterScreen;

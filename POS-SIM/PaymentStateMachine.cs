@@ -19,7 +19,7 @@ namespace POS_SIM
         public decimal Amount { get; private set; } = 0;
         public string CardMethod { get; private set; } = "";
 
-        public event Action<TerminalState, string> OnStateChanged;
+        public event Action<TerminalState, string>? OnStateChanged;
 
         public void EnterAmount(decimal amount)
         {
@@ -37,39 +37,48 @@ namespace POS_SIM
             OnStateChanged?.Invoke(CurrentState, $"{method} DETECTED\nPROCESSING...");
         }
 
-        public void Process()
+        public bool Process()
         {
-            if (CurrentState != TerminalState.CardRead) return;
+            if (CurrentState != TerminalState.CardRead) return false;
             CurrentState = TerminalState.Processing;
             OnStateChanged?.Invoke(CurrentState, "CONTACTING HOST...");
-
-            // Simulate async processing with a timer
-            var timer = new System.Windows.Forms.Timer();
-            timer.Interval = 2000;
-            timer.Tick += (s, e) =>
-            {
-                timer.Stop();
-                // 80% approval rate for simulation
-                var rng = new Random();
-                if (rng.Next(100) < 80)
-                    Approve();
-                else
-                    Decline();
-            };
-            timer.Start();
+            return true;
         }
 
-        private void Approve()
+        public bool BeginCashPayment()
+        {
+            if (CurrentState != TerminalState.AmountEntered) return false;
+            CardMethod = "CASH";
+            CurrentState = TerminalState.Processing;
+            OnStateChanged?.Invoke(CurrentState, "CASH PAYMENT\nRECORDING SALE...");
+            return true;
+        }
+
+        public void CompleteHostResult(bool approved, string reason, string receiptText)
+        {
+            if (CurrentState != TerminalState.Processing) return;
+
+            if (approved)
+                Approve(receiptText);
+            else
+                Decline(reason, receiptText);
+        }
+
+        private void Approve(string receiptText)
         {
             CurrentState = TerminalState.Approved;
-            OnStateChanged?.Invoke(CurrentState, $"APPROVED\n{Amount:C}\nTHANK YOU!");
+            OnStateChanged?.Invoke(CurrentState, string.IsNullOrWhiteSpace(receiptText)
+                ? $"APPROVED\n{Amount:C}\nTHANK YOU!"
+                : receiptText);
             Reset();
         }
 
-        private void Decline()
+        private void Decline(string reason, string receiptText)
         {
             CurrentState = TerminalState.Declined;
-            OnStateChanged?.Invoke(CurrentState, "DECLINED\nPLEASE TRY AGAIN");
+            OnStateChanged?.Invoke(CurrentState, string.IsNullOrWhiteSpace(receiptText)
+                ? $"DECLINED\n{reason}"
+                : receiptText);
             Reset();
         }
 

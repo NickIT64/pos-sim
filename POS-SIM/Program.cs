@@ -2,16 +2,15 @@ namespace POS_SIM
 {
     internal static class Program
     {
-        /// <summary>
-        ///  The main entry point for the application.
-        /// </summary>
         [STAThread]
         static void Main()
         {
-            // To customize application configuration such as set high DPI settings or default font,
-            // see https://aka.ms/applicationconfiguration.
             ApplicationConfiguration.Initialize();
-            Application.Run(new TerminalForm());
+
+            // No main form on purpose. Closing lane 1 used to kill lanes 2 to 4 with it.
+            // The app now exits when the last register closes (see RegisterControlServer.Unregister).
+            RegisterControlServer.OpenRegister();
+            Application.Run();
         }
     }
 }

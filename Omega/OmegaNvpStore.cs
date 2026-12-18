@@ -64,6 +64,29 @@ namespace Omega
             }
         }
 
+        /// <summary>
+        /// Drops a finished transaction's NVPs. Before this existed the store just kept every
+        /// transaction forever, so a register left running all day slowly ate memory.
+        /// </summary>
+        public bool ForgetTransaction(string trsId)
+        {
+            lock (_lock)
+            {
+                return _transactionStores.Remove(trsId);
+            }
+        }
+
+        public int OpenTransactionCount
+        {
+            get
+            {
+                lock (_lock)
+                {
+                    return _transactionStores.Count;
+                }
+            }
+        }
+
         public void GAddNvp(string key, string value)
         {
             lock (_lock)

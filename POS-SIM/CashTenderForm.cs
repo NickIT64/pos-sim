@@ -1,5 +1,6 @@
 using System.Drawing;
 using System.Windows.Forms;
+using POS.Shared;
 
 namespace POS_SIM
 {
@@ -30,7 +31,7 @@ namespace POS_SIM
             });
             Controls.Add(new Label
             {
-                Text = $"TOTAL DUE: {_total:C}",
+                Text = $"TOTAL DUE: {Money.Display(_total)}",
                 ForeColor = Color.FromArgb(155, 221, 241),
                 Font = new Font("Bahnschrift", 13F, FontStyle.Bold),
                 Location = new Point(24, 66),
@@ -40,7 +41,7 @@ namespace POS_SIM
 
             _amountBox = new TextBox
             {
-                Text = total.ToString("0.00"),
+                Text = Money.ToWire(total),
                 Font = new Font("Consolas", 22F, FontStyle.Bold),
                 ForeColor = Color.White,
                 BackColor = Color.FromArgb(17, 23, 28),
@@ -55,7 +56,7 @@ namespace POS_SIM
             {
                 var button = new Button
                 {
-                    Text = amount.ToString("C0"),
+                    Text = $"${amount:0}",
                     Width = 87,
                     Height = 36,
                     BackColor = Color.FromArgb(50, 91, 116),
@@ -63,7 +64,7 @@ namespace POS_SIM
                     FlatStyle = FlatStyle.Flat,
                     Font = new Font("Bahnschrift", 10F, FontStyle.Bold)
                 };
-                button.Click += (_, _) => _amountBox.Text = amount.ToString("0.00");
+                button.Click += (_, _) => _amountBox.Text = Money.ToWire(amount);
                 quickAmounts.Controls.Add(button);
             }
             Controls.Add(quickAmounts);
@@ -81,9 +82,10 @@ namespace POS_SIM
 
         private void AcceptCash(object? sender, EventArgs e)
         {
-            if (!decimal.TryParse(_amountBox.Text, out decimal tendered) || tendered < _total)
+            // Accepts 20.00 and 20,00. decimal.TryParse on a Bosnian PC read "20.00" as 2000.
+            if (!Money.TryParseUserInput(_amountBox.Text, out decimal tendered) || tendered < _total)
             {
-                MessageBox.Show($"Enter at least {_total:C}.", "Insufficient cash", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                MessageBox.Show($"Enter at least {Money.Display(_total)}.", "Insufficient cash", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
 

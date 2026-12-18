@@ -14,8 +14,12 @@ namespace POS_SIM
         private static readonly Color Success = Color.FromArgb(40, 151, 91);
         private static readonly Color Danger = Color.FromArgb(184, 67, 62);
 
+        private static readonly Color Warning = Color.FromArgb(255, 211, 105);
+        private static readonly Color Good = Color.FromArgb(119, 233, 173);
+        private static readonly Color Bad = Color.FromArgb(247, 138, 128);
+
         private readonly PosDatabase _db = new();
-        private readonly OmegaPaymentHost _omega = new();
+        private readonly OmegaPaymentHost _omega;
         private readonly PaymentStateMachine _machine = new();
         private readonly List<BasketItem> _basket = new();
 
@@ -26,31 +30,67 @@ namespace POS_SIM
         private Label _totalLabel = null!;
         private Label _itemCountLabel = null!;
         private TextBox _scanBox = null!;
+        private Label _statusLabel = null!;
         private int _currentBusinessDayId = -1;
         private int _currentShiftId = -1;
         private int _currentCashierId = -1;
         private string _currentCashierName = "UNKNOWN";
 
-        public TerminalForm()
+        public TerminalForm(int laneNumber = 1)
         {
+            LaneNumber = laneNumber;
+            TerminalId = $"TERM-{laneNumber:000}";
+            _omega = new OmegaPaymentHost(new OmegaOptions { TerminalId = TerminalId });
+
             InitializeComponent();
             SetupTerminal();
             _machine.OnStateChanged += OnStateChanged;
             _omega.TransactionStarted += OnOmegaTransactionStarted;
-            RegisterControlServer.Register(this);
             Load += async (_, _) => await StartSessionAsync();
-            FormClosed += (_, _) => RegisterControlServer.Unregister(this);
+            FormClosed += (_, _) => EndSession();
         }
+
+        public int LaneNumber { get; }
+
+        public string TerminalId { get; }
 
         internal void RebootInPlace()
         {
-            if (_machine.CurrentState == TerminalState.Processing) return;
+            if (_machine.IsBusy) return;
             _basket.Clear();
-            _machine.Cancel();
+            if (_machine.CurrentState != TerminalState.Idle) _machine.Cancel();
             RefreshBasket();
-            _display.ForeColor = Color.FromArgb(119, 233, 173);
+            _display.ForeColor = Good;
             _display.Text = "REGISTER REBOOTED - READY";
-            PosLogger.Warn("SESSION", "Register soft reboot completed from Management Console.");
+            PosLogger.Warn("SESSION", $"{TerminalId} soft reboot completed from Management Console.");
+        }
+
+        internal string StatusLine()
+        {
+            var batch = _omega.CurrentBatch;
+            return $"{TerminalId}|STATE:{_machine.CurrentState}|BATCH:{batch.BatchId}|CARD:{batch.CardCount}/{Money.ToWire(batch.CardTotal)}|SAF:{_omega.PendingSafCount}";
+        }
+
+        internal async Task<string> CloseBatchAsync()
+        {
+            if (_machine.CurrentState != TerminalState.Idle || _basket.Count > 0)
+            {
+                return $"{TerminalId}:BUSY_FINISH_THE_SALE_FIRST";
+            }
+
+            var result = await _omega.CloseBatchAsync();
+            PosLogger.Info("BATCH", result.ToReport().Replace("\n", " | "));
+            UpdateStatusBar();
+            return result.Closed
+                ? $"{TerminalId}:BATCH_CLOSED:{result.BatchId}|CARD:{result.CardCount}/{Money.ToWire(result.CardTotal)}|CASH:{result.CashCount}/{Money.ToWire(result.CashTotal)}|NEXT:{result.NextBatchId}"
+                : $"{TerminalId}:BATCH_NOT_CLOSED:{result.BatchId}|RC:{result.ResponseCode}|{result.Message}";
+        }
+
+        internal async Task<string> ForwardSafAsync()
+        {
+            int sent = await _omega.ForwardSafAsync();
+            UpdateStatusBar();
+            return $"{TerminalId}:SAF_FORWARDED:{sent}|PENDING:{_omega.PendingSafCount}";
         }
 
         private void OnOmegaTransactionStarted(string trsId, int trsNum) =>
@@ -58,22 +98,74 @@ namespace POS_SIM
 
         private async Task StartSessionAsync()
         {
-            _db.Initialize();
-            var login = new LoginForm(_db);
-            if (login.ShowDialog() != DialogResult.OK)
+            try
             {
-                Application.Exit();
-                return;
+                _db.Initialize();
+                using var login = new LoginForm(_db);
+                if (login.ShowDialog(this) != DialogResult.OK)
+                {
+                    // Used to be Application.Exit(), which killed every lane, not just this one.
+                    Close();
+                    return;
+                }
+
+                _currentCashierId = login.CashierId;
+                _currentCashierName = login.CashierName;
+
+                // One business day stays open until someone closes it. The old code opened a new one on every launch.
+                _currentBusinessDayId = await _db.GetOrOpenBusinessDayAsync();
+                _currentShiftId = await _db.StartShiftAsync(_currentCashierId, _currentBusinessDayId);
+                await ReloadProductsAsync();
+
+                PosLogger.Info("SESSION", $"Session started - {TerminalId} - Cashier: {_currentCashierName}");
+                _display.Text = "READY TO SCAN";
+                UpdateStatusBar();
+
+                if (_omega.PendingSafCount > 0)
+                {
+                    _ = ForwardSafQuietlyAsync();
+                }
+            }
+            catch (Exception ex)
+            {
+                PosLogger.Error("SESSION", $"Register failed to start: {ex.Message}");
+                MessageBox.Show(this, $"The register couldn't start.\n\n{ex.Message}", "POS SIM", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                Close();
+            }
+        }
+
+        private void EndSession()
+        {
+            RegisterControlServer.Unregister(this);
+            if (_currentShiftId <= 0) return;
+
+            try
+            {
+                // Shifts used to stay ACTIVE forever. Close it on the way out.
+                // Task.Run so the UI thread never waits on its own continuation.
+                int shiftId = _currentShiftId;
+                Task.Run(() => _db.EndShiftAsync(shiftId)).Wait(TimeSpan.FromSeconds(3));
+                PosLogger.Info("SESSION", $"Shift {shiftId} ended on {TerminalId}");
+            }
+            catch (Exception ex)
+            {
+                PosLogger.Warn("SESSION", $"Could not end shift {_currentShiftId}: {ex.GetBaseException().Message}");
+            }
+        }
+
+        private async Task ForwardSafQuietlyAsync()
+        {
+            try
+            {
+                int sent = await _omega.ForwardSafAsync();
+                if (sent > 0) PosLogger.Info("SAF", $"{TerminalId} sent {sent} stored offline sale(s) to the host");
+            }
+            catch (Exception ex)
+            {
+                PosLogger.Warn("SAF", $"SAF forward failed: {ex.Message}");
             }
 
-            _currentCashierId = login.CashierId;
-            _currentCashierName = login.CashierName;
-            _currentBusinessDayId = await _db.OpenBusinessDayAsync();
-            _currentShiftId = await _db.StartShiftAsync(_currentCashierId, _currentBusinessDayId);
-            await ReloadProductsAsync();
-
-            PosLogger.Info("SESSION", $"Session started - Cashier: {_currentCashierName}");
-            _display.Text = "READY TO SCAN";
+            UpdateStatusBar();
         }
 
         private async Task ReloadProductsAsync()
@@ -83,7 +175,7 @@ namespace POS_SIM
             foreach (var product in _products)
             {
                 var button = CreateButton(
-                    $"{product.Name}\n{product.Price:C}\nPLU {product.Plu}",
+                    $"{product.Name}\n{Money.Display(product.Price)}\nPLU {product.Plu}",
                     Accent,
                     172,
                     94,
@@ -105,7 +197,7 @@ namespace POS_SIM
         {
             PosLogger.Source = "TERMINAL";
             PosLogger.Info("GENERAL", "POS Terminal starting up...");
-            Text = "POS SIM Register";
+            Text = $"POS SIM Register {LaneNumber:00} ({TerminalId})";
             MinimumSize = new Size(1180, 760);
             Size = new Size(1400, 900);
             StartPosition = FormStartPosition.CenterScreen;
@@ -282,13 +374,93 @@ namespace POS_SIM
         private Control BuildTaskbar()
         {
             var bar = new Panel { Dock = DockStyle.Fill, BackColor = Color.FromArgb(17, 22, 27) };
-            var menu = CreateButton("MENU", Accent, 105, 42, 10, (_, _) =>
-                MessageBox.Show("POS-SIM menu is ready for the next management features.", "Menu", MessageBoxButtons.OK, MessageBoxIcon.Information));
+            var menu = CreateButton("MENU", Accent, 105, 42, 10);
             menu.Location = new Point(10, 12);
+            menu.Click += (_, _) => BuildMenu().Show(menu, new Point(0, -4), ToolStripDropDownDirection.AboveRight);
             bar.Controls.Add(menu);
-            var status = new Label { Text = "* ONLINE   |   REGISTER 01   |   CASHIER SESSION ACTIVE", AutoSize = true, ForeColor = Color.FromArgb(153, 190, 169), Font = new Font("Segoe UI", 9.5F, FontStyle.Bold), Location = new Point(140, 24) };
-            bar.Controls.Add(status);
+            _statusLabel = new Label { Text = $"REGISTER {LaneNumber:00}   |   {TerminalId}   |   STARTING", AutoSize = true, ForeColor = Color.FromArgb(153, 190, 169), Font = new Font("Segoe UI", 9.5F, FontStyle.Bold), Location = new Point(140, 24) };
+            bar.Controls.Add(_statusLabel);
             return bar;
+        }
+
+        private ContextMenuStrip BuildMenu()
+        {
+            var menu = new ContextMenuStrip { Font = new Font("Segoe UI", 10F) };
+            menu.Items.Add("Batch totals", null, (_, _) => ShowBatchTotals());
+            menu.Items.Add("Close batch (end of day)", null, async (_, _) => await CloseBatchFromMenuAsync());
+            menu.Items.Add($"Send stored offline sales ({_omega.PendingSafCount})", null, async (_, _) => await ForwardSafFromMenuAsync());
+            menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add("Open Omega log folder", null, (_, _) => OpenLogFolder());
+            return menu;
+        }
+
+        private void ShowBatchTotals()
+        {
+            var t = _omega.CurrentBatch;
+            MessageBox.Show(this,
+                $"Batch {t.BatchId} on {TerminalId}\n\n" +
+                $"Card: {t.CardCount} sale(s), {Money.Display(t.CardTotal)} ({t.OfflineCount} approved offline)\n" +
+                $"Cash: {t.CashCount} sale(s), {Money.Display(t.CashTotal)}\n\n" +
+                $"Stored offline sales waiting for the host: {_omega.PendingSafCount} ({Money.Display(_omega.PendingSafTotal)})",
+                "Batch totals", MessageBoxButtons.OK, MessageBoxIcon.Information);
+        }
+
+        private async Task CloseBatchFromMenuAsync()
+        {
+            if (_machine.CurrentState != TerminalState.Idle || _basket.Count > 0)
+            {
+                MessageBox.Show(this, "Finish or clear the current sale first.", "Close batch", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            try
+            {
+                _display.ForeColor = Warning;
+                _display.Text = "CLOSING BATCH...";
+                var result = await _omega.CloseBatchAsync();
+                _display.ForeColor = result.Closed ? Good : Bad;
+                _display.Text = result.Closed ? $"BATCH {result.BatchId} CLOSED" : "BATCH NOT CLOSED";
+                PosLogger.Info("BATCH", result.ToReport().Replace("\n", " | "));
+                MessageBox.Show(this, result.ToReport(), "Close batch", MessageBoxButtons.OK,
+                    result.Closed ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
+            }
+            catch (Exception ex)
+            {
+                PosLogger.Error("BATCH", $"Batch close failed: {ex.Message}");
+                MessageBox.Show(this, ex.Message, "Close batch failed", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+
+            UpdateStatusBar();
+        }
+
+        private async Task ForwardSafFromMenuAsync()
+        {
+            int before = _omega.PendingSafCount;
+            await ForwardSafQuietlyAsync();
+            MessageBox.Show(this, $"Sent {before - _omega.PendingSafCount} of {before}. {_omega.PendingSafCount} still waiting.",
+                "Stored offline sales", MessageBoxButtons.OK, MessageBoxIcon.Information);
+        }
+
+        private void OpenLogFolder()
+        {
+            string? folder = Path.GetDirectoryName(_omega.LogPath);
+            if (folder is null || !Directory.Exists(folder)) return;
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("explorer.exe", folder) { UseShellExecute = true });
+        }
+
+        private void UpdateStatusBar()
+        {
+            if (IsDisposed || _statusLabel is null) return;
+            if (InvokeRequired)
+            {
+                BeginInvoke(UpdateStatusBar);
+                return;
+            }
+
+            int saf = _omega.PendingSafCount;
+            string online = saf > 0 ? $"OFFLINE SALES WAITING: {saf}" : "ONLINE";
+            _statusLabel.Text = $"* {online}   |   REGISTER {LaneNumber:00}   |   {TerminalId}   |   BATCH {_omega.CurrentBatch.BatchId}   |   CASHIER {_currentCashierName.ToUpperInvariant()}";
+            _statusLabel.ForeColor = saf > 0 ? Warning : Color.FromArgb(153, 190, 169);
         }
 
         private static Button CreateButton(string text, Color color, int width, int height, float fontSize, EventHandler? handler = null)
@@ -331,7 +503,7 @@ namespace POS_SIM
             var product = _products.FirstOrDefault(p => string.Equals(p.Plu, plu.Trim(), StringComparison.OrdinalIgnoreCase));
             if (product is null)
             {
-                _display.ForeColor = Color.FromArgb(247, 138, 128);
+                _display.ForeColor = Bad;
                 _display.Text = "UNKNOWN PLU - TRY AGAIN";
                 return;
             }
@@ -347,14 +519,15 @@ namespace POS_SIM
             if (existing is null) _basket.Add(new BasketItem(product, 1));
             else existing.Quantity++;
 
-            _display.ForeColor = Color.FromArgb(119, 233, 173);
+            _display.ForeColor = Good;
             _display.Text = $"ADDED: {product.Name.ToUpperInvariant()}";
             RefreshBasket();
-            PosLogger.Info("TOUCH_ACTIVITY", $"Item added: {product.Name} | PLU: {product.Plu} | Price: {product.Price:C}");
+            PosLogger.Info("TOUCH_ACTIVITY", $"Item added: {product.Name} | PLU: {product.Plu} | Price: {Money.ToWire(product.Price)}");
         }
 
         private void RemoveSelectedOne()
         {
+            if (!CanEditBasket()) return;
             BasketItem? item = GetSelectedOrLastBasketItem();
             if (item is null) return;
             item.Quantity--;
@@ -364,10 +537,33 @@ namespace POS_SIM
 
         private void RemoveSelectedLine()
         {
+            if (!CanEditBasket()) return;
             BasketItem? item = GetSelectedOrLastBasketItem();
             if (item is null) return;
             _basket.Remove(item);
             RefreshBasket();
+        }
+
+        /// <summary>
+        /// The basket can only change while the sale is open. If it was already totalled, editing reopens it
+        /// so the cashier has to press TOTAL again. Before this you could void items after TOTAL and the
+        /// card got charged the old amount.
+        /// </summary>
+        private bool CanEditBasket()
+        {
+            if (_machine.CurrentState == TerminalState.AmountEntered)
+            {
+                _machine.ReopenSale();
+            }
+
+            if (_machine.CurrentState != TerminalState.Idle)
+            {
+                _display.ForeColor = Bad;
+                _display.Text = "PAYMENT IN PROGRESS";
+                return false;
+            }
+
+            return true;
         }
 
         private BasketItem? GetSelectedOrLastBasketItem()
@@ -379,9 +575,9 @@ namespace POS_SIM
 
         private void ClearSale()
         {
-            if (_machine.CurrentState == TerminalState.Processing) return;
+            if (_machine.IsBusy) return;
             _basket.Clear();
-            _machine.Cancel();
+            if (_machine.CurrentState != TerminalState.Idle) _machine.Cancel();
             RefreshBasket();
         }
 
@@ -395,13 +591,13 @@ namespace POS_SIM
             {
                 var line = new ListViewItem(item.Product.Name) { Tag = item };
                 line.SubItems.Add(item.Product.Plu);
-                line.SubItems.Add(item.Quantity.ToString());
-                line.SubItems.Add(item.Product.Price.ToString("C"));
-                line.SubItems.Add((item.Product.Price * item.Quantity).ToString("C"));
+                line.SubItems.Add(item.Quantity.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                line.SubItems.Add(Money.Display(item.Product.Price));
+                line.SubItems.Add(Money.Display(item.Product.Price * item.Quantity));
                 _basketView.Items.Add(line);
             }
             _basketView.EndUpdate();
-            _totalLabel.Text = BasketTotal.ToString("C");
+            _totalLabel.Text = Money.Display(BasketTotal);
             _itemCountLabel.Text = $"{_basket.Sum(item => item.Quantity)} item(s)";
         }
 
@@ -409,7 +605,7 @@ namespace POS_SIM
         {
             if (_basket.Count == 0)
             {
-                _display.ForeColor = Color.FromArgb(247, 138, 128);
+                _display.ForeColor = Bad;
                 _display.Text = "ADD AN ITEM FIRST";
                 return;
             }
@@ -425,8 +621,7 @@ namespace POS_SIM
             }
 
             PosLogger.Info("TOUCH_ACTIVITY", $"Card read method: {method}");
-            _machine.ReadCard(method);
-            if (!_machine.Process()) return;
+            if (!_machine.ReadCard(method) || !_machine.Process()) return;
             await ProcessOmegaSaleAsync(method, "SALE");
         }
 
@@ -438,7 +633,7 @@ namespace POS_SIM
                 return;
             }
 
-            using var tenderDialog = new CashTenderForm(BasketTotal);
+            using var tenderDialog = new CashTenderForm(_machine.Amount);
             if (tenderDialog.ShowDialog(this) != DialogResult.OK) return;
             if (!_machine.BeginCashPayment()) return;
             await ProcessOmegaSaleAsync("CASH", "CASH", tenderDialog.TenderedAmount);
@@ -446,17 +641,28 @@ namespace POS_SIM
 
         private void ShowTotalRequired()
         {
-            _display.ForeColor = Color.FromArgb(247, 138, 128);
+            _display.ForeColor = Bad;
             _display.Text = "PRESS TOTAL BEFORE PAYMENT";
         }
 
         private async Task ProcessOmegaSaleAsync(string method, string transactionType, decimal cashTendered = 0m)
         {
+            // Charge what was totalled, and refuse if the basket changed somehow. Belt and braces with CanEditBasket.
+            decimal amount = _machine.Amount;
+            if (amount != BasketTotal)
+            {
+                PosLogger.Error("PAYMENT_PROCESSOR", $"Basket total {Money.ToWire(BasketTotal)} doesn't match totalled amount {Money.ToWire(amount)}. Sale stopped.");
+                _machine.CompleteHostResult(false, "Basket changed after total", "DECLINED\nBASKET CHANGED, PRESS TOTAL AGAIN");
+                return;
+            }
+
+            var items = BuildTransactionItems();
+
             try
             {
                 var result = await _omega.ProcessSaleAsync(new OmegaTransactionRequest
                 {
-                    Amount = BasketTotal,
+                    Amount = amount,
                     CardMethod = method,
                     TransactionType = transactionType,
                     CashTendered = cashTendered,
@@ -468,7 +674,10 @@ namespace POS_SIM
                         Quantity = item.Quantity
                     }).ToList()
                 });
-                PosLogger.Info("OMEGA", $"Host result TRS#: {result.TrsNum} | Approved: {result.Approved} | Code: {result.HostResponseCode} | Auth: {result.HostAuthCode} | Reason: {result.ResponseReason}");
+                PosLogger.Info("OMEGA", $"Host result TRS#: {result.TrsNum} | Approved: {result.Approved} | Offline: {result.ApprovedOffline} | Code: {result.HostResponseCode} | Auth: {result.HostAuthCode} | Reason: {result.ResponseReason}");
+
+                // Declines get recorded too now. Before, only approvals made it into the database.
+                await RecordSaleAsync(amount, method, items, result);
                 _machine.CompleteHostResult(result.Approved, result.ResponseReason, result.ReceiptText);
             }
             catch (Exception ex)
@@ -476,37 +685,59 @@ namespace POS_SIM
                 PosLogger.Error("OMEGA", $"Omega processing failed: {ex.Message}");
                 _machine.CompleteHostResult(false, "Omega processing failed", "DECLINED\nOMEGA PROCESSING FAILED");
             }
+
+            UpdateStatusBar();
         }
 
-        private async void OnStateChanged(TerminalState state, string message)
+        private async Task RecordSaleAsync(decimal amount, string tender, IReadOnlyList<TransactionLineItem> items, OmegaTransactionResult result)
         {
+            try
+            {
+                await _db.RecordSaleAsync(new SaleRecord(
+                    _currentShiftId,
+                    amount,
+                    tender,
+                    result.Approved ? DbStatus.Approved : DbStatus.Declined,
+                    items,
+                    TerminalId,
+                    result.TrsNum,
+                    result.HostResponseCode,
+                    result.HostAuthCode));
+            }
+            catch (Exception ex)
+            {
+                // The money side already happened, so don't pretend the sale failed. Just shout in the log.
+                PosLogger.Error("DATABASE", $"Sale TRS# {result.TrsNum} went through but wasn't saved: {ex.Message}");
+            }
+        }
+
+        private void OnStateChanged(TerminalState state, string message)
+        {
+            if (IsDisposed) return;
             _display.Text = message.Replace("\r", " ").Replace("\n", " | ");
             PosLogger.Info("PAYMENT_PROCESSOR", $"State changed to: {state} | Display: {_display.Text}");
             switch (state)
             {
                 case TerminalState.AmountEntered:
-                    _display.ForeColor = Color.FromArgb(255, 211, 105);
-                    _display.Text = $"TOTAL {BasketTotal:C} - SELECT PAYMENT";
+                    _display.ForeColor = Warning;
+                    _display.Text = $"TOTAL {Money.Display(_machine.Amount)} - SELECT PAYMENT";
                     break;
+                case TerminalState.CardRead:
                 case TerminalState.Processing:
-                    _display.ForeColor = Color.FromArgb(255, 211, 105);
+                    _display.ForeColor = Warning;
                     break;
                 case TerminalState.Approved:
-                    _display.ForeColor = Color.FromArgb(119, 233, 173);
-                    decimal approvedAmount = _machine.Amount;
-                    string approvedTender = _machine.CardMethod;
-                    var approvedItems = BuildTransactionItems();
-                    await _db.RecordTransactionWithItemsAsync(_currentShiftId, approvedAmount, approvedTender, "APPROVED", approvedItems);
-                    PosLogger.Info("PAYMENT_PROCESSOR", $"Transaction APPROVED - Amount: {approvedAmount:C}");
+                    _display.ForeColor = Good;
+                    PosLogger.Info("PAYMENT_PROCESSOR", $"Transaction APPROVED - Amount: {Money.ToWire(_machine.Amount)}");
                     _basket.Clear();
                     RefreshBasket();
                     break;
                 case TerminalState.Declined:
-                    _display.ForeColor = Color.FromArgb(247, 138, 128);
-                    PosLogger.Warn("PAYMENT_PROCESSOR", $"Transaction DECLINED - Amount: {_machine.Amount:C}");
+                    _display.ForeColor = Bad;
+                    PosLogger.Warn("PAYMENT_PROCESSOR", $"Transaction DECLINED - Amount: {Money.ToWire(_machine.Amount)}");
                     break;
                 default:
-                    _display.ForeColor = Color.FromArgb(119, 233, 173);
+                    _display.ForeColor = Good;
                     break;
             }
         }

@@ -8,7 +8,7 @@ namespace Omega
         private readonly OmegaNvpStore _store;
         private readonly string _filePath;
 
-        public OmegaLogger(OmegaNvpStore store, string? logDirectory = null)
+        public OmegaLogger(OmegaNvpStore store, string? logDirectory = null, string? fileTag = null)
         {
             _store = store;
             string directory = logDirectory ?? Path.Combine(
@@ -17,7 +17,9 @@ namespace Omega
                 "Logs");
 
             Directory.CreateDirectory(directory);
-            _filePath = Path.Combine(directory, $"Omega-Log-{DateTime.Now:yyyy-MM-dd_HH-mm-ss}.log");
+            // The terminal ID is in the name so two lanes started in the same second don't fight over one file.
+            string tag = string.IsNullOrWhiteSpace(fileTag) ? "" : $"{fileTag}-";
+            _filePath = Path.Combine(directory, $"Omega-Log-{tag}{DateTime.Now.ToString("yyyy-MM-dd_HH-mm-ss", System.Globalization.CultureInfo.InvariantCulture)}.log");
         }
 
         public string FilePath => _filePath;
@@ -51,7 +53,7 @@ namespace Omega
         public string? GetNvp(string actor, ProxyTransactionContext context, string key)
         {
             string? value = _store.GetNvp(context.TrsId, key);
-            string display = value is null ? "(missing)" : FormatDisplayValue(value);
+            string display = value is null ? "(missing)" : FormatDisplayValue(MaskIfSensitive(key, value));
             Write(actor, "GetNVP", $"{FormatNvpKey(key)} {display}", context);
             return value;
         }
@@ -65,7 +67,7 @@ namespace Omega
             foreach (string key in keys)
             {
                 string display = result.TryGetValue(key, out string? value)
-                    ? FormatDisplayValue(value)
+                    ? FormatDisplayValue(MaskIfSensitive(key, value))
                     : "(missing)";
                 Write(actor, "GetMulti", $"{FormatNvpKey(key)} {display}", context);
             }
@@ -119,10 +121,17 @@ namespace Omega
             return result;
         }
 
+        /// <summary>Free text line for things that aren't an NVP change (SAF forwarding, batch close).</summary>
+        public void Note(string actor, ProxyTransactionContext context, string message, string level = "INFO")
+        {
+            Write(actor, "Note", Clean(message), context, level);
+        }
+
         public void LogStartTransaction(string actor, ProxyTransactionContext context)
         {
-            _store.AddNvp(context.TrsId, "sm.STARTTRAN", context.TrsNum.ToString());
-            context.Nvp["sm.STARTTRAN"] = context.TrsNum.ToString();
+            string trsNum = context.TrsNum.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            _store.AddNvp(context.TrsId, "sm.STARTTRAN", trsNum);
+            context.Nvp["sm.STARTTRAN"] = trsNum;
             Write(actor, "AddNVP", $"smSTARTTRAN {context.TrsNum}", context);
         }
 
@@ -139,13 +148,34 @@ namespace Omega
 
             lock (_lock)
             {
-                File.AppendAllText(_filePath, entry + Environment.NewLine);
+                try
+                {
+                    File.AppendAllText(_filePath, entry + Environment.NewLine);
+                }
+                catch (IOException)
+                {
+                    // Log file locked by an editor or AV scanner. Losing a trace line beats crashing a sale.
+                }
             }
         }
 
         private static string FormatPayload(string key, string value)
         {
-            return $"{FormatNvpKey(key)} ({FormatDisplayValue(value)})";
+            return $"{FormatNvpKey(key)} ({FormatDisplayValue(MaskIfSensitive(key, value))})";
+        }
+
+        // Card data never hits the log file in the clear, no matter which method logged it.
+        private static readonly HashSet<string> SensitiveKeys = new(StringComparer.OrdinalIgnoreCase)
+        {
+            "sm.PAN", "sm.TRACK2", "dm.EXPDATE"
+        };
+
+        private static string MaskIfSensitive(string key, string value)
+        {
+            if (!SensitiveKeys.Contains(key) || value.Contains('*')) return value;
+            return key.Equals("sm.TRACK2", StringComparison.OrdinalIgnoreCase) ? CardManager.MaskTrack2(value)
+                : key.Equals("sm.PAN", StringComparison.OrdinalIgnoreCase) ? CardManager.MaskPan(value)
+                : "****";
         }
 
         private static string FormatNvpKey(string key)

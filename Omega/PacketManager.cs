@@ -1,70 +1,70 @@
+using System.Globalization;
 using POS.Shared;
 
 namespace Omega
 {
+    /// <summary>Builds the 0200 request out of the transaction NVPs and turns the reply back into NVPs.</summary>
     public sealed class PacketManager
     {
         private readonly OmegaOptions _options;
         private readonly HostManager _hostManager;
-        private readonly BatchManager _batchManager;
         private readonly OmegaLogger _logger;
 
-        public PacketManager(
-            OmegaOptions options,
-            HostManager hostManager,
-            BatchManager batchManager,
-            OmegaLogger logger)
+        public PacketManager(OmegaOptions options, HostManager hostManager, OmegaLogger logger)
         {
             _options = options;
             _hostManager = hostManager;
-            _batchManager = batchManager;
             _logger = logger;
         }
 
-        public async Task<Dictionary<string, string>> SendAndParseAsync(
+        public Dictionary<string, string> BuildAuthorizationPacket(ProxyTransactionContext context)
+        {
+            _logger.AddNvp("PacketManager", context, "sg.PACKETVERSION", "1.1");
+            _logger.AddNvp("PacketManager", context, "sg.MTI", "0200");
+            _logger.AddNvp("PacketManager", context, "sg.PROCESSINGCODE", context.Request.ProcessingCode);
+            _logger.AddNvp("PacketManager", context, "sg.BITMAP", "SIMULATED");
+            _logger.AddNvp("PacketManager", context, "ao.TIPAMOUNT", "0.00");
+            _logger.AddNvp("PacketManager", context, "ao.CASHBACKAMOUNT", "0.00");
+            _logger.AddNvp("PacketManager", context, "bg.CLONEFLAG", "false");
+
+            // Only send what the host needs. Line items, log bookkeeping and connection settings stay local.
+            var packet = context.Nvp
+                .Where(pair => !IsLocalOnly(pair.Key))
+                .ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.OrdinalIgnoreCase);
+
+            int length = NvpPacket.Serialize(packet).Length;
+            packet["ng.PACKETLENGTH"] = length.ToString(CultureInfo.InvariantCulture);
+            _logger.AddNvp("PacketManager", context, "ng.PACKETLENGTH", packet["ng.PACKETLENGTH"]);
+            return packet;
+        }
+
+        public async Task<(HostReply Reply, Dictionary<string, string> Response)> SendAsync(
             ProxyTransactionContext context,
+            Dictionary<string, string> packet,
             CancellationToken cancellationToken = default)
         {
-            string packet = BuildPacket(context);
-            string responsePacket = await _hostManager.SendAsync(context, packet, cancellationToken);
-            var response = NvpPacket.Parse(responsePacket);
-
-            bool approved = response.TryGetValue("bg.APPROVEDFLAG", out string? approvedFlag) &&
-                            bool.TryParse(approvedFlag, out bool parsed) &&
-                            parsed;
-
-            string reason = response.GetValueOrDefault("sg.RESPONSEREASON", approved ? "Approved" : "Declined");
-            if (!approved)
+            HostReply reply = await _hostManager.SendAsync(context, NvpPacket.Serialize(packet), cancellationToken);
+            if (reply.Delivery != HostDelivery.Answered)
             {
-                _batchManager.RemoveFromBatch(context, reason);
+                return (reply, HostManager.BuildUnavailableResponse(reply.Reason));
             }
 
+            var response = NvpPacket.Parse(reply.Packet);
             foreach (var pair in response)
             {
                 _logger.AddNvp("PacketManager", context, pair.Key, pair.Value);
             }
 
-            return response;
+            return (reply, response);
         }
 
-        private string BuildPacket(ProxyTransactionContext context)
-        {
-            _logger.AddNvp("PacketManager", context, "sg.PACKETVERSION", "1.0");
-            _logger.AddNvp("PacketManager", context, "sg.MTI", "0200");
-            _logger.AddNvp("PacketManager", context, "sg.PROCESSINGCODE", context.Request.ProcessingCode);
-            _logger.AddNvp("PacketManager", context, "sg.BITMAP", "SIMULATED");
-            _logger.AddNvp("PacketManager", context, "sg.HOSTIP", _options.HostIp);
-            _logger.AddNvp("PacketManager", context, "ng.HOSTPORT", _options.HostPort.ToString());
-            _logger.AddNvp("PacketManager", context, "ng.CONNTIMEOUTMS", _options.ConnectionTimeoutMs.ToString());
-            _logger.AddNvp("PacketManager", context, "bg.CONNECTIONSTATUS", "false");
-            _logger.AddNvp("PacketManager", context, "ao.TIPAMOUNT", "0.00");
-            _logger.AddNvp("PacketManager", context, "ao.CASHBACKAMOUNT", "0.00");
-            _logger.AddNvp("PacketManager", context, "bg.CLONEFLAG", "false");
-
-            string packetWithoutLength = NvpPacket.Serialize(context.Nvp);
-            _logger.AddNvp("PacketManager", context, "ng.PACKETLENGTH", packetWithoutLength.Length.ToString());
-
-            return NvpPacket.Serialize(context.Nvp);
-        }
+        private static bool IsLocalOnly(string key) =>
+            key.StartsWith("sg.ITEM", StringComparison.OrdinalIgnoreCase) ||
+            key.StartsWith("am.ITEM", StringComparison.OrdinalIgnoreCase) ||
+            key.StartsWith("ng.ITEM", StringComparison.OrdinalIgnoreCase) ||
+            key.Equals("sm.STARTTRAN", StringComparison.OrdinalIgnoreCase) ||
+            key.Equals("sg.RESPONSEREASON", StringComparison.OrdinalIgnoreCase) ||
+            key.Equals("bg.CARDVALID", StringComparison.OrdinalIgnoreCase) ||
+            key.Equals("bg.CONNECTIONSTATUS", StringComparison.OrdinalIgnoreCase);
     }
 }

@@ -1,0 +1,33 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  windows:
+    name: Build everything and test (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+      - name: Restore
+        run: dotnet restore POS-SIM.sln
+      - name: Build
+        run: dotnet build POS-SIM.sln --configuration Release --no-restore
+      - name: Test
+        run: dotnet test POS-SIM.sln --configuration Release --no-build --logger "console;verbosity=normal"
+
+  linux:
+    name: Engine and host tests (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+      - name: Test
+        run: dotnet test POS.Tests/POS.Tests.csproj --configuration Release

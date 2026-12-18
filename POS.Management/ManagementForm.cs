@@ -10,7 +10,10 @@ namespace POS.Management
     public partial class ManagementForm : Form
     {
         private TcpClient? _client;
-        private bool _connected = false;
+        private StreamReader? _reader;
+        private StreamWriter? _writer;
+        private readonly SemaphoreSlim _commandLock = new(1, 1);
+        private bool _connected;
         private readonly PosDatabase _db = new();
         private DataGridView _productsGrid = null!;
         private TextBox _pluBox = null!;
@@ -69,7 +72,7 @@ namespace POS.Management
             btnConnect.Size = new Size(200, 40);
             btnConnect.Location = new Point(360, 88);
             btnConnect.Name = "btnConnect";
-            btnConnect.Click += BtnConnect_Click;
+            btnConnect.Click += async (s, e) => await ConnectAsync(btnConnect);
             this.Controls.Add(btnConnect);
 
             // Log box
@@ -84,10 +87,12 @@ namespace POS.Management
             this.Controls.Add(log);
 
             // Command buttons
-            AddCmdButton("PING", Color.FromArgb(30, 100, 180), new Point(185, 340), "PING");
-            AddCmdButton("STATUS", Color.FromArgb(30, 100, 180), new Point(295, 340), "STATUS");
-            AddCmdButton("REBOOT", Color.FromArgb(180, 120, 0), new Point(405, 340), "REBOOT");
-            AddCmdButton("RUN SIM", Color.FromArgb(103, 79, 156), new Point(515, 340), "RUN_ANOTHER_SIM");
+            AddCmdButton("PING", Color.FromArgb(30, 100, 180), new Point(75, 340), "PING");
+            AddCmdButton("STATUS", Color.FromArgb(30, 100, 180), new Point(185, 340), "STATUS");
+            AddCmdButton("REBOOT", Color.FromArgb(180, 120, 0), new Point(295, 340), "REBOOT");
+            AddCmdButton("RUN SIM", Color.FromArgb(103, 79, 156), new Point(405, 340), "RUN_ANOTHER_SIM");
+            AddCmdButton("SEND SAF", Color.FromArgb(40, 120, 110), new Point(515, 340), "FORWARD_SAF");
+            AddCmdButton("CLOSE BATCH", Color.FromArgb(150, 60, 60), new Point(625, 340), "CLOSE_BATCH");
 
             // Custom command
             var txtCmd = new TextBox();
@@ -108,7 +113,7 @@ namespace POS.Management
             btnSend.FlatStyle = FlatStyle.Flat;
             btnSend.Size = new Size(100, 35);
             btnSend.Location = new Point(830, 410);
-            btnSend.Click += (s, e) => SendCommand(txtCmd.Text);
+            btnSend.Click += async (s, e) => await SendCommandAsync(txtCmd.Text);
             this.Controls.Add(btnSend);
 
             var rateLabel = new Label
@@ -253,7 +258,7 @@ namespace POS.Management
             _selectedProductId = product.Id;
             _pluBox.Text = product.Plu;
             _nameBox.Text = product.Name;
-            _priceBox.Text = product.Price.ToString("0.00");
+            _priceBox.Text = Money.ToWire(product.Price);
             _departmentBox.Text = product.Department;
             _activeBox.Checked = product.IsActive;
         }
@@ -278,7 +283,7 @@ namespace POS.Management
                 return;
             }
 
-            if (!decimal.TryParse(_priceBox.Text, out decimal price) || price < 0)
+            if (!Money.TryParseUserInput(_priceBox.Text, out decimal price) || price < 0)
             {
                 MessageBox.Show("Enter a valid product price.", "Invalid price", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
@@ -295,7 +300,7 @@ namespace POS.Management
                     _activeBox.Checked));
                 await LoadProductsAsync();
                 Log($"Saved product: {_nameBox.Text} ({_pluBox.Text})");
-                if (_connected) SendCommand("REFRESH_PRODUCTS");
+                if (_connected) await SendCommandAsync("REFRESH_PRODUCTS");
             }
             catch (Exception ex)
             {
@@ -313,7 +318,7 @@ namespace POS.Management
             btn.FlatStyle = FlatStyle.Flat;
             btn.Size = new Size(100, 40);
             btn.Location = location;
-            btn.Click += (s, e) => SendCommand(cmd);
+            btn.Click += async (s, e) => await SendCommandAsync(cmd);
             this.Controls.Add(btn);
         }
 
@@ -336,11 +341,16 @@ namespace POS.Management
             }
         }
 
-        private void BtnConnect_Click(object? sender, EventArgs e)
+        private async Task ConnectAsync(Button connectButton)
         {
             try
             {
-                _client = new TcpClient("127.0.0.1", PosRegisterControl.RegisterControlPort);
+                var client = new TcpClient();
+                await client.ConnectAsync("127.0.0.1", PosRegisterControl.RegisterControlPort);
+                var stream = client.GetStream();
+                _client = client;
+                _reader = new StreamReader(stream, Encoding.UTF8, leaveOpen: true);
+                _writer = new StreamWriter(stream, new UTF8Encoding(false), leaveOpen: true) { AutoFlush = true };
                 _connected = true;
 
                 if (Controls["lblStatus"] is Label lblStatus)
@@ -349,13 +359,8 @@ namespace POS.Management
                     lblStatus.ForeColor = Color.LimeGreen;
                 }
 
-                // Disable connect button once connected
-                if (sender is Button btn)
-                {
-                    btn.Enabled = false;
-                    btn.BackColor = Color.FromArgb(50, 50, 50);
-                }
-
+                connectButton.Enabled = false;
+                connectButton.BackColor = Color.FromArgb(50, 50, 50);
                 Log($"Connected to live POS SIM Register on port {PosRegisterControl.RegisterControlPort}");
             }
             catch (Exception ex)
@@ -364,37 +369,52 @@ namespace POS.Management
             }
         }
 
-        private void SendCommand(string cmd)
+        /// <summary>
+        /// Sends one command and waits for one reply line. Used to be a blocking read of whatever bytes
+        /// showed up, on the UI thread, so a slow batch close froze the console and long replies got cut.
+        /// </summary>
+        private async Task SendCommandAsync(string cmd)
         {
-            if (!_connected) { Log("No POS SIM Register is connected."); return; }
+            if (!_connected || _writer is null || _reader is null) { Log("No POS SIM Register is connected."); return; }
             if (string.IsNullOrWhiteSpace(cmd)) return;
 
+            await _commandLock.WaitAsync();
             try
             {
-                if (_client is null) throw new InvalidOperationException("Register connection is unavailable.");
-                var stream = _client.GetStream();
-                var data = Encoding.UTF8.GetBytes(cmd.Trim() + Environment.NewLine);
-                stream.Write(data, 0, data.Length);
-                Log($">> SENT: {cmd.ToUpper()}");
-                PosLogger.Info($"Command sent to POS SIM Register: {cmd.ToUpper()}");
+                string command = cmd.Trim().ToUpperInvariant();
+                await _writer.WriteLineAsync(command);
+                Log($">> SENT: {command}");
+                PosLogger.Info($"Command sent to POS SIM Register: {command}");
 
-                var buffer = new byte[1024];
-                int bytes = stream.Read(buffer, 0, buffer.Length);
-                string response = Encoding.UTF8.GetString(buffer, 0, bytes);
-                Log($"<< RECV: {response}");
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+                string? response = await _reader.ReadLineAsync(timeout.Token);
+                if (response is null) throw new IOException("Register closed the connection.");
 
+                // Multi-lane replies come back as one line split with " ; ". One line per lane reads better.
+                foreach (string part in response.Split(" ; "))
+                {
+                    Log($"<< RECV: {part}");
+                }
             }
             catch (Exception ex)
             {
                 Log($"Error: {ex.Message}");
                 MarkDisconnected();
             }
+            finally
+            {
+                _commandLock.Release();
+            }
         }
 
         private void MarkDisconnected()
         {
             _connected = false;
+            _reader?.Dispose();
+            _writer?.Dispose();
             _client?.Dispose();
+            _reader = null;
+            _writer = null;
             _client = null;
             if (Controls["lblStatus"] is Label lblStatus)
             {

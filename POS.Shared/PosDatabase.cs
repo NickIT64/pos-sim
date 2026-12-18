@@ -1,5 +1,6 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Security.Cryptography;
 using System.IO;
 using System.Threading.Tasks;
@@ -16,6 +17,18 @@ namespace POS.Shared
     public record ProductRecord(int Id, string Plu, string Name, decimal Price, string Department, bool IsActive);
 
     public record TransactionLineItem(string Plu, string Name, decimal UnitPrice, int Quantity);
+
+    /// <summary>Everything we know about a finished sale, approved or not.</summary>
+    public record SaleRecord(
+        int ShiftId,
+        decimal Amount,
+        string Tender,
+        string Result,
+        IReadOnlyList<TransactionLineItem> Items,
+        string? TerminalId = null,
+        int? TrsNum = null,
+        string? ResponseCode = null,
+        string? AuthCode = null);
 
     public record TransactionRecord(
         int Id,
@@ -44,6 +57,8 @@ namespace POS.Shared
         public const string Open = "OPEN";
         public const string Closed = "CLOSED";
         public const string Active = "ACTIVE";
+        public const string Approved = "APPROVED";
+        public const string Declined = "DECLINED";
     }
 
     // ---------------------------------------------------------------------------
@@ -56,11 +71,13 @@ namespace POS.Shared
         Task<int> CreateCashierAsync(string name, string pin);
         Task<CashierRecord?> LoginCashierAsync(string pin);
         Task<int> OpenBusinessDayAsync();
+        Task<int> GetOrOpenBusinessDayAsync();
         Task CloseBusinessDayAsync(int businessDayId);
         Task<int> StartShiftAsync(int cashierId, int businessDayId);
         Task EndShiftAsync(int shiftId);
         Task<int> RecordTransactionAsync(int shiftId, decimal amount, string cardMethod, string result);
         Task<int> RecordTransactionWithItemsAsync(int shiftId, decimal amount, string tenderType, string result, IReadOnlyList<TransactionLineItem> items);
+        Task<int> RecordSaleAsync(SaleRecord sale);
         Task<IReadOnlyList<TransactionRecord>> GetTransactionsByShiftAsync(int shiftId);
         Task<ShiftSummary?> GetShiftSummaryAsync(int shiftId);
         Task<IReadOnlyList<ShiftSummary>> GetShiftsByBusinessDayAsync(int businessDayId);
@@ -83,8 +100,20 @@ namespace POS.Shared
                 Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
                 "POS-SIM", "posdata.db");
 
-            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-            _connectionString = $"Data Source={path}";
+            string? directory = Path.GetDirectoryName(Path.GetFullPath(path));
+            if (!string.IsNullOrEmpty(directory))
+            {
+                Directory.CreateDirectory(directory);
+            }
+
+            // Default Timeout makes SQLite wait for a lock instead of throwing straight away.
+            // That was the "crashes if DB Browser is open" bug.
+            _connectionString = new SqliteConnectionStringBuilder
+            {
+                DataSource = path,
+                DefaultTimeout = 10,
+                Pooling = true
+            }.ToString();
         }
 
         // ---------------------------------------------------------------------------
@@ -96,10 +125,10 @@ namespace POS.Shared
             var conn = new SqliteConnection(_connectionString);
             await conn.OpenAsync();
 
-            // Enforce foreign keys — SQLite disables them by default.
-            using var fkCmd = conn.CreateCommand();
-            fkCmd.CommandText = "PRAGMA foreign_keys = ON;";
-            await fkCmd.ExecuteNonQueryAsync();
+            // Foreign keys are off by default in SQLite. busy_timeout = wait up to 10s on a lock.
+            using var pragmaCmd = conn.CreateCommand();
+            pragmaCmd.CommandText = "PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 10000;";
+            await pragmaCmd.ExecuteNonQueryAsync();
 
             return conn;
         }
@@ -162,9 +191,12 @@ namespace POS.Shared
             using var conn = new SqliteConnection(_connectionString);
             conn.Open();
 
-            using var fkCmd = conn.CreateCommand();
-            fkCmd.CommandText = "PRAGMA foreign_keys = ON;";
-            fkCmd.ExecuteNonQuery();
+            using (var pragmaCmd = conn.CreateCommand())
+            {
+                // WAL lets the register, the management console and DB Browser read while one of them writes.
+                pragmaCmd.CommandText = "PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 10000; PRAGMA journal_mode = WAL;";
+                pragmaCmd.ExecuteNonQuery();
+            }
 
             using var tx = conn.BeginTransaction();
             try
@@ -228,6 +260,7 @@ namespace POS.Shared
                 ";
                 cmd.ExecuteNonQuery();
 
+                MigrateTransactionColumns(conn, tx);
                 SeedDefaultCashierIfNeeded(conn, tx);
                 SeedDefaultProductsIfNeeded(conn, tx);
                 tx.Commit();
@@ -252,7 +285,7 @@ namespace POS.Shared
             if (string.IsNullOrWhiteSpace(pin))
                 throw new ArgumentException("PIN cannot be empty.", nameof(pin));
 
-            string Pin = HashPin(pin);
+            string hashedPin = HashPin(pin);
 
             await using var conn = await OpenConnectionAsync();
             var cmd = conn.CreateCommand();
@@ -261,8 +294,8 @@ namespace POS.Shared
                 VALUES ($name, $Pin, $created);
             ";
             cmd.Parameters.AddWithValue("$name", name);
-            cmd.Parameters.AddWithValue("$Pin", Pin);
-            cmd.Parameters.AddWithValue("$created", DateTime.UtcNow.ToString("o"));
+            cmd.Parameters.AddWithValue("$Pin", hashedPin);
+            cmd.Parameters.AddWithValue("$created", DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture));
             await cmd.ExecuteNonQueryAsync();
 
             int id = await GetLastInsertRowIdAsync(conn);
@@ -332,13 +365,41 @@ namespace POS.Shared
                 INSERT INTO BusinessDays (OpenedAt, Status)
                 VALUES ($opened, $status);
             ";
-            cmd.Parameters.AddWithValue("$opened", DateTime.UtcNow.ToString("o"));
+            cmd.Parameters.AddWithValue("$opened", DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture));
             cmd.Parameters.AddWithValue("$status", DbStatus.Open);
             await cmd.ExecuteNonQueryAsync();
 
             int id = await GetLastInsertRowIdAsync(conn);
             PosLogger.Info("DATABASE", $"Business day opened (ID: {id})");
             return id;
+        }
+
+        /// <summary>
+        /// Real stores don't open a new business day every time a register boots.
+        /// Reuse the open one if there is one, otherwise open a fresh day.
+        /// </summary>
+        public async Task<int> GetOrOpenBusinessDayAsync()
+        {
+            await using (var conn = await OpenConnectionAsync())
+            {
+                var cmd = conn.CreateCommand();
+                cmd.CommandText = @"
+                    SELECT Id FROM BusinessDays
+                    WHERE  Status = $open
+                    ORDER  BY Id DESC
+                    LIMIT  1;
+                ";
+                cmd.Parameters.AddWithValue("$open", DbStatus.Open);
+                object? existing = await cmd.ExecuteScalarAsync();
+                if (existing is not null && existing is not DBNull)
+                {
+                    int id = Convert.ToInt32(existing, CultureInfo.InvariantCulture);
+                    PosLogger.Info("DATABASE", $"Reusing open business day (ID: {id})");
+                    return id;
+                }
+            }
+
+            return await OpenBusinessDayAsync();
         }
 
         public async Task CloseBusinessDayAsync(int businessDayId)
@@ -353,7 +414,7 @@ namespace POS.Shared
                 SET    ClosedAt = $closed, Status = $status
                 WHERE  Id = $id AND Status = $open;
             ";
-            cmd.Parameters.AddWithValue("$closed", DateTime.UtcNow.ToString("o"));
+            cmd.Parameters.AddWithValue("$closed", DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture));
             cmd.Parameters.AddWithValue("$status", DbStatus.Closed);
             cmd.Parameters.AddWithValue("$open", DbStatus.Open);
             cmd.Parameters.AddWithValue("$id", businessDayId);
@@ -397,7 +458,7 @@ namespace POS.Shared
             ";
             cmd.Parameters.AddWithValue("$cid", cashierId);
             cmd.Parameters.AddWithValue("$bid", businessDayId);
-            cmd.Parameters.AddWithValue("$started", DateTime.UtcNow.ToString("o"));
+            cmd.Parameters.AddWithValue("$started", DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture));
             cmd.Parameters.AddWithValue("$status", DbStatus.Active);
             await cmd.ExecuteNonQueryAsync();
 
@@ -417,7 +478,7 @@ namespace POS.Shared
                 SET    EndedAt = $ended, Status = $closed
                 WHERE  Id = $id AND Status = $active;
             ";
-            cmd.Parameters.AddWithValue("$ended", DateTime.UtcNow.ToString("o"));
+            cmd.Parameters.AddWithValue("$ended", DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture));
             cmd.Parameters.AddWithValue("$closed", DbStatus.Closed);
             cmd.Parameters.AddWithValue("$active", DbStatus.Active);
             cmd.Parameters.AddWithValue("$id", shiftId);
@@ -456,7 +517,7 @@ namespace POS.Shared
             cmd.Parameters.AddWithValue("$amount", (double)amount);
             cmd.Parameters.AddWithValue("$method", cardMethod);
             cmd.Parameters.AddWithValue("$result", result);
-            cmd.Parameters.AddWithValue("$ts", DateTime.UtcNow.ToString("o"));
+            cmd.Parameters.AddWithValue("$ts", DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture));
             await cmd.ExecuteNonQueryAsync();
 
             int id = await GetLastInsertRowIdAsync(conn);
@@ -465,15 +526,28 @@ namespace POS.Shared
             return id;
         }
 
-        public async Task<int> RecordTransactionWithItemsAsync(
+        public Task<int> RecordTransactionWithItemsAsync(
             int shiftId,
             decimal amount,
             string tenderType,
             string result,
             IReadOnlyList<TransactionLineItem> items)
         {
-            if (items.Count == 0)
-                throw new ArgumentException("A sale must contain at least one item.", nameof(items));
+            return RecordSaleAsync(new SaleRecord(shiftId, amount, tenderType, result, items));
+        }
+
+        public async Task<int> RecordSaleAsync(SaleRecord sale)
+        {
+            if (sale.ShiftId <= 0)
+                throw new ArgumentOutOfRangeException(nameof(sale), "Shift ID must be positive.");
+            if (sale.Amount < 0)
+                throw new ArgumentOutOfRangeException(nameof(sale), "Amount cannot be negative.");
+            if (string.IsNullOrWhiteSpace(sale.Tender))
+                throw new ArgumentException("Tender type cannot be empty.", nameof(sale));
+            if (string.IsNullOrWhiteSpace(sale.Result))
+                throw new ArgumentException("Result cannot be empty.", nameof(sale));
+            if (sale.Items.Count == 0)
+                throw new ArgumentException("A sale must contain at least one item.", nameof(sale));
 
             await using var conn = await OpenConnectionAsync();
             await using var tx = conn.BeginTransaction();
@@ -481,18 +555,22 @@ namespace POS.Shared
             var transactionCmd = conn.CreateCommand();
             transactionCmd.Transaction = tx;
             transactionCmd.CommandText = @"
-                INSERT INTO Transactions (ShiftId, Amount, CardMethod, Result, Timestamp)
-                VALUES ($sid, $amount, $tender, $result, $ts);
+                INSERT INTO Transactions (ShiftId, Amount, CardMethod, Result, Timestamp, TerminalId, TrsNum, ResponseCode, AuthCode)
+                VALUES ($sid, $amount, $tender, $result, $ts, $terminal, $trsNum, $rc, $auth);
             ";
-            transactionCmd.Parameters.AddWithValue("$sid", shiftId);
-            transactionCmd.Parameters.AddWithValue("$amount", (double)amount);
-            transactionCmd.Parameters.AddWithValue("$tender", tenderType);
-            transactionCmd.Parameters.AddWithValue("$result", result);
-            transactionCmd.Parameters.AddWithValue("$ts", DateTime.UtcNow.ToString("o"));
+            transactionCmd.Parameters.AddWithValue("$sid", sale.ShiftId);
+            transactionCmd.Parameters.AddWithValue("$amount", (double)sale.Amount);
+            transactionCmd.Parameters.AddWithValue("$tender", sale.Tender);
+            transactionCmd.Parameters.AddWithValue("$result", sale.Result);
+            transactionCmd.Parameters.AddWithValue("$ts", DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture));
+            transactionCmd.Parameters.AddWithValue("$terminal", (object?)sale.TerminalId ?? DBNull.Value);
+            transactionCmd.Parameters.AddWithValue("$trsNum", (object?)sale.TrsNum ?? DBNull.Value);
+            transactionCmd.Parameters.AddWithValue("$rc", (object?)sale.ResponseCode ?? DBNull.Value);
+            transactionCmd.Parameters.AddWithValue("$auth", (object?)sale.AuthCode ?? DBNull.Value);
             await transactionCmd.ExecuteNonQueryAsync();
 
-            int transactionId = await GetLastInsertRowIdAsync(conn);
-            foreach (var item in items)
+            int transactionId = await GetLastInsertRowIdAsync(conn, tx);
+            foreach (var item in sale.Items)
             {
                 var itemCmd = conn.CreateCommand();
                 itemCmd.Transaction = tx;
@@ -508,8 +586,9 @@ namespace POS.Shared
                 await itemCmd.ExecuteNonQueryAsync();
             }
 
-            tx.Commit();
-            PosLogger.Info("DATABASE", $"Basket sale recorded: {result} {amount:C} via {tenderType} (ID: {transactionId})");
+            await tx.CommitAsync();
+            PosLogger.Info("DATABASE",
+                $"Sale recorded: {sale.Result} {Money.Display(sale.Amount)} via {sale.Tender} (ID: {transactionId}, RC: {sale.ResponseCode ?? "-"})");
             return transactionId;
         }
 
@@ -533,7 +612,7 @@ namespace POS.Shared
                     reader.GetInt32(0),
                     reader.GetString(1),
                     reader.GetString(2),
-                    (decimal)reader.GetDouble(3),
+                    ReadMoney(reader, 3),
                     reader.GetString(4),
                     reader.GetInt32(5) == 1));
             }
@@ -600,10 +679,10 @@ namespace POS.Shared
                 records.Add(new TransactionRecord(
                     Id: reader.GetInt32(0),
                     ShiftId: reader.GetInt32(1),
-                    Amount: (decimal)reader.GetDouble(2),
+                    Amount: ReadMoney(reader, 2),
                     CardMethod: reader.GetString(3),
                     Result: reader.GetString(4),
-                    TimestampUtc: DateTime.Parse(reader.GetString(5)).ToUniversalTime()));
+                    TimestampUtc: ParseUtc(reader.GetString(5))));
             }
 
             return records;
@@ -686,13 +765,56 @@ namespace POS.Shared
                 ShiftId: reader.GetInt32(0),
                 CashierId: reader.GetInt32(1),
                 CashierName: reader.GetString(2),
-                StartedAtUtc: DateTime.Parse(reader.GetString(3)).ToUniversalTime(),
+                StartedAtUtc: ParseUtc(reader.GetString(3)),
                 EndedAtUtc: endedAtRaw is null
                                       ? null
-                                      : DateTime.Parse(endedAtRaw).ToUniversalTime(),
+                                      : ParseUtc(endedAtRaw),
                 Status: reader.GetString(5),
                 TransactionCount: reader.GetInt32(6),
-                TotalApproved: (decimal)reader.GetDouble(7));
+                TotalApproved: ReadMoney(reader, 7));
+        }
+
+        private static decimal ReadMoney(SqliteDataReader reader, int ordinal) =>
+            // Amounts live in REAL columns (old schema), so round on the way out to kill float noise.
+            decimal.Round(Convert.ToDecimal(reader.GetDouble(ordinal), CultureInfo.InvariantCulture), 2);
+
+        private static DateTime ParseUtc(string value) =>
+            DateTime.Parse(value, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind).ToUniversalTime();
+
+        /// <summary>
+        /// Adds the columns that came in later without nuking anyone's existing posdata.db.
+        /// </summary>
+        private static void MigrateTransactionColumns(SqliteConnection conn, SqliteTransaction tx)
+        {
+            var existing = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var infoCmd = conn.CreateCommand();
+            infoCmd.Transaction = tx;
+            infoCmd.CommandText = "PRAGMA table_info(Transactions);";
+            using (var reader = infoCmd.ExecuteReader())
+            {
+                while (reader.Read())
+                {
+                    existing.Add(reader.GetString(1));
+                }
+            }
+
+            var wanted = new (string Name, string Type)[]
+            {
+                ("TerminalId", "TEXT"),
+                ("TrsNum", "INTEGER"),
+                ("ResponseCode", "TEXT"),
+                ("AuthCode", "TEXT")
+            };
+
+            foreach (var (name, type) in wanted)
+            {
+                if (existing.Contains(name)) continue;
+                var alterCmd = conn.CreateCommand();
+                alterCmd.Transaction = tx;
+                alterCmd.CommandText = $"ALTER TABLE Transactions ADD COLUMN {name} {type};";
+                alterCmd.ExecuteNonQuery();
+                PosLogger.Info("DATABASE", $"Migrated Transactions table: added {name}");
+            }
         }
 
         private static void SeedDefaultCashierIfNeeded(SqliteConnection conn, SqliteTransaction tx)
@@ -715,7 +837,7 @@ namespace POS.Shared
             ";
             insertCmd.Parameters.AddWithValue("$name", "Default Cashier");
             insertCmd.Parameters.AddWithValue("$Pin", HashPin("0000"));
-            insertCmd.Parameters.AddWithValue("$created", DateTime.UtcNow.ToString("o"));
+            insertCmd.Parameters.AddWithValue("$created", DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture));
             insertCmd.ExecuteNonQuery();
 
             PosLogger.Info("DATABASE", "Seeded default cashier with PIN 0000.");
@@ -758,12 +880,13 @@ namespace POS.Shared
             PosLogger.Info("DATABASE", "Seeded four default convenience-store products.");
         }
 
-        private static async Task<int> GetLastInsertRowIdAsync(SqliteConnection conn)
+        private static async Task<int> GetLastInsertRowIdAsync(SqliteConnection conn, SqliteTransaction? tx = null)
         {
             var cmd = conn.CreateCommand();
+            cmd.Transaction = tx;
             cmd.CommandText = "SELECT last_insert_rowid();";
             var result = await cmd.ExecuteScalarAsync();
-            return Convert.ToInt32(result);
+            return Convert.ToInt32(result, CultureInfo.InvariantCulture);
         }
     }
 }

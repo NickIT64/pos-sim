@@ -97,11 +97,12 @@ namespace POS_SIM
 
         private void PinButton_Click(object? sender, EventArgs e)
         {
-            var btn = (Button)sender;
-            var pinDisplay = (Label)this.Controls["pinDisplay"];
-            var lblStatus = (Label)this.Controls["lblStatus"];
+            if (sender is not Button btn) return;
+            var pinDisplay = (Label)this.Controls["pinDisplay"]!;
+            var lblStatus = (Label)this.Controls["lblStatus"]!;
+            string key = btn.Tag?.ToString() ?? "";
 
-            switch (btn.Tag.ToString())
+            switch (key)
             {
                 case "←":
                     if (_enteredPin.Length > 0)
@@ -112,7 +113,7 @@ namespace POS_SIM
                     return;
                 default:
                     if (_enteredPin.Length < 4)
-                        _enteredPin += btn.Tag.ToString();
+                        _enteredPin += key;
                     break;
             }
 
@@ -124,7 +125,7 @@ namespace POS_SIM
 
         private async Task AttemptLoginAsync()
         {
-            var lblStatus = (Label)this.Controls["lblStatus"];
+            var lblStatus = (Label)this.Controls["lblStatus"]!;
 
             if (_enteredPin.Length < 4)
             {
@@ -132,7 +133,19 @@ namespace POS_SIM
                 return;
             }
 
-            var result = await _db.LoginCashierAsync(_enteredPin);
+            CashierRecord? result;
+            try
+            {
+                result = await _db.LoginCashierAsync(_enteredPin);
+            }
+            catch (Exception ex)
+            {
+                // A locked or broken database used to crash the whole register from here.
+                lblStatus.Text = "Database unavailable. Try again.";
+                PosLogger.Error("AUTH", $"Login failed: {ex.Message}");
+                return;
+            }
+
             if (result is not null)
             {
                 CashierId = result.Id;
@@ -145,7 +158,7 @@ namespace POS_SIM
             {
                 lblStatus.Text = "Invalid PIN. Try again.";
                 _enteredPin = "";
-                var pinDisplay = (Label)this.Controls["pinDisplay"];
+                var pinDisplay = (Label)this.Controls["pinDisplay"]!;
                 pinDisplay.Text = "_ _ _ _";
                 PosLogger.Warn("AUTH", "Failed login attempt");
             }

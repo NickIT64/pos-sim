@@ -1,0 +1,12 @@
+<Project>
+  <!-- Shared settings for every project in the solution. -->
+  <PropertyGroup>
+    <LangVersion>latest</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <!-- Lets the WinForms projects at least restore on Linux/macOS. They still only run on Windows. -->
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <Authors>Nikola Babic</Authors>
+    <Product>POS-SIM</Product>
+  </PropertyGroup>
+</Project>

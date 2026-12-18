@@ -1,36 +1,82 @@
 using System.Net;
 using System.Net.Sockets;
-using System.Text;
 using POS.Shared;
 
 namespace POS_SIM
 {
+    /// <summary>
+    /// Owns the open registers (lanes 1 to 4) and the localhost control port the Management Console talks to.
+    /// One command per line, one reply per line.
+    /// </summary>
     internal static class RegisterControlServer
     {
         private const int MaxRegisters = 4;
         private static readonly object Sync = new();
         private static readonly List<TerminalForm> Registers = new();
         private static TcpListener? _listener;
-        private static int _pendingLaunches;
 
-        public static void Register(TerminalForm register)
+        /// <summary>Opens the next free lane. Returns null if all four are open.</summary>
+        public static TerminalForm? OpenRegister()
         {
+            int lane;
+            lock (Sync)
+            {
+                Registers.RemoveAll(form => form.IsDisposed);
+                if (Registers.Count >= MaxRegisters) return null;
+
+                // Lowest free lane number, so closing lane 2 and opening a new one gives you lane 2 again.
+                lane = Enumerable.Range(1, MaxRegisters).First(n => Registers.All(r => r.LaneNumber != n));
+            }
+
+            var register = new TerminalForm(lane);
+            if (lane > 1)
+            {
+                register.StartPosition = FormStartPosition.Manual;
+                register.Location = new Point(35 + ((lane - 1) * 26), 35 + ((lane - 1) * 26));
+            }
+
             lock (Sync)
             {
                 Registers.Add(register);
-                if (_listener is not null) return;
-
-                _listener = new TcpListener(IPAddress.Loopback, PosRegisterControl.RegisterControlPort);
-                _listener.Start();
-                _ = Task.Run(AcceptLoopAsync);
+                StartListenerIfNeeded();
             }
+
+            register.Show();
+            return register;
         }
 
         public static void Unregister(TerminalForm register)
         {
+            bool last;
             lock (Sync)
             {
                 Registers.Remove(register);
+                Registers.RemoveAll(form => form.IsDisposed);
+                last = Registers.Count == 0;
+            }
+
+            if (last)
+            {
+                _listener?.Stop();
+                Application.ExitThread();
+            }
+        }
+
+        private static void StartListenerIfNeeded()
+        {
+            if (_listener is not null) return;
+
+            try
+            {
+                _listener = new TcpListener(IPAddress.Loopback, PosRegisterControl.RegisterControlPort);
+                _listener.Start();
+                _ = Task.Run(AcceptLoopAsync);
+            }
+            catch (SocketException ex)
+            {
+                // Another copy of the register already has the port. The register still works, just without remote control.
+                PosLogger.Warn("CONTROL", $"Control port {PosRegisterControl.RegisterControlPort} unavailable: {ex.SocketErrorCode}");
+                _listener = null;
             }
         }
 
@@ -38,99 +84,142 @@ namespace POS_SIM
         {
             while (true)
             {
+                TcpClient client;
                 try
                 {
-                    TcpClient client = await _listener!.AcceptTcpClientAsync();
-                    _ = Task.Run(() => HandleClientAsync(client));
+                    client = await _listener!.AcceptTcpClientAsync();
                 }
-                catch (ObjectDisposedException)
+                catch (Exception ex) when (ex is ObjectDisposedException or SocketException or InvalidOperationException)
                 {
                     return;
                 }
-                catch (SocketException)
-                {
-                    return;
-                }
+
+                _ = Task.Run(() => HandleClientAsync(client));
             }
         }
 
         private static async Task HandleClientAsync(TcpClient client)
         {
-            using (client)
-            await using (NetworkStream stream = client.GetStream())
-            using (var reader = new StreamReader(stream, leaveOpen: true))
-            using (var writer = new StreamWriter(stream, leaveOpen: true) { AutoFlush = true })
+            try
             {
-                while (true)
+                using (client)
+                await using (NetworkStream stream = client.GetStream())
+                using (var reader = new StreamReader(stream, leaveOpen: true))
+                using (var writer = new StreamWriter(stream, leaveOpen: true) { AutoFlush = true })
                 {
-                    string? command = await reader.ReadLineAsync();
-                    if (string.IsNullOrWhiteSpace(command)) return;
-                    await writer.WriteLineAsync(await ExecuteAsync(command.Trim()));
+                    while (true)
+                    {
+                        string? command = await reader.ReadLineAsync();
+                        if (command is null) return;
+                        if (string.IsNullOrWhiteSpace(command)) continue;
+
+                        string reply;
+                        try
+                        {
+                            reply = await ExecuteAsync(command.Trim());
+                        }
+                        catch (Exception ex)
+                        {
+                            reply = $"REGISTER:ERROR:{ex.Message.Replace('\n', ' ')}";
+                        }
+
+                        await writer.WriteLineAsync(reply);
+                    }
                 }
+            }
+            catch (Exception ex) when (ex is IOException or SocketException)
+            {
+                // Console disconnected.
             }
         }
 
         private static async Task<string> ExecuteAsync(string command)
         {
-            TerminalForm? register;
+            List<TerminalForm> registers;
             lock (Sync)
             {
                 Registers.RemoveAll(form => form.IsDisposed);
-                register = Registers.FirstOrDefault();
+                registers = Registers.OrderBy(r => r.LaneNumber).ToList();
             }
 
-            if (register is null) return "REGISTER:NOT_RUNNING";
+            if (registers.Count == 0) return "REGISTER:NOT_RUNNING";
+            TerminalForm first = registers[0];
 
             switch (command.ToUpperInvariant())
             {
                 case "PING":
                     return "PONG";
+
                 case "STATUS":
-                    lock (Sync) return $"REGISTER:RUNNING|COUNT:{Registers.Count}";
-                case "REBOOT":
-                    await RunOnUiThreadAsync(register, register.RebootInPlace);
-                    return "REGISTER:REBOOTED";
-                case "REFRESH_PRODUCTS":
-                    await RunOnUiThreadAsync(register, register.RefreshProductCatalog);
-                    return "REGISTER:PRODUCT_CATALOG_REFRESHED";
-                case "RUN_ANOTHER_SIM":
-                    lock (Sync)
+                {
+                    var lines = new List<string>();
+                    foreach (var register in registers)
                     {
-                        if (Registers.Count + _pendingLaunches >= MaxRegisters)
-                            return "REGISTER:MAX_SIMULATORS_REACHED";
-                        _pendingLaunches++;
+                        lines.Add(await OnUiThreadAsync(register, () => Task.FromResult(register.StatusLine())));
                     }
 
-                    try
+                    return $"REGISTER:RUNNING|COUNT:{registers.Count}|{string.Join(" ; ", lines)}";
+                }
+
+                case "REBOOT":
+                    foreach (var register in registers)
                     {
-                        await RunOnUiThreadAsync(register, () =>
-                        {
-                            var next = new TerminalForm { StartPosition = FormStartPosition.Manual };
-                            int registerNumber;
-                            lock (Sync) registerNumber = Registers.Count;
-                            next.Location = new Point(35 + (registerNumber * 26), 35 + (registerNumber * 26));
-                            next.Show();
-                        });
-                        return "REGISTER:ADDITIONAL_SIM_STARTED";
+                        await OnUiThreadAsync(register, () => { register.RebootInPlace(); return Task.FromResult(0); });
                     }
-                    finally
+
+                    return "REGISTER:REBOOTED";
+
+                case "REFRESH_PRODUCTS":
+                    foreach (var register in registers)
                     {
-                        lock (Sync) _pendingLaunches--;
+                        await OnUiThreadAsync(register, () => { register.RefreshProductCatalog(); return Task.FromResult(0); });
                     }
+
+                    return "REGISTER:PRODUCT_CATALOG_REFRESHED";
+
+                case "CLOSE_BATCH":
+                {
+                    var results = new List<string>();
+                    foreach (var register in registers)
+                    {
+                        results.Add(await OnUiThreadAsync(register, register.CloseBatchAsync));
+                    }
+
+                    return string.Join(" ; ", results);
+                }
+
+                case "FORWARD_SAF":
+                {
+                    var results = new List<string>();
+                    foreach (var register in registers)
+                    {
+                        results.Add(await OnUiThreadAsync(register, register.ForwardSafAsync));
+                    }
+
+                    return string.Join(" ; ", results);
+                }
+
+                case "RUN_ANOTHER_SIM":
+                {
+                    TerminalForm? opened = await OnUiThreadAsync(first, () => Task.FromResult(OpenRegister()));
+                    return opened is null
+                        ? "REGISTER:MAX_SIMULATORS_REACHED"
+                        : $"REGISTER:ADDITIONAL_SIM_STARTED|LANE:{opened.LaneNumber}|{opened.TerminalId}";
+                }
+
                 default:
                     return $"REGISTER:UNKNOWN_CMD:{command}";
             }
         }
 
-        private static Task RunOnUiThreadAsync(TerminalForm register, Action action)
+        private static Task<T> OnUiThreadAsync<T>(Control control, Func<Task<T>> action)
         {
-            var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            register.BeginInvoke(new Action(() =>
+            var completion = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
+            control.BeginInvoke(new Action(async () =>
             {
                 try
                 {
-                    action();
-                    completion.SetResult();
+                    completion.SetResult(await action());
                 }
                 catch (Exception ex)
                 {
